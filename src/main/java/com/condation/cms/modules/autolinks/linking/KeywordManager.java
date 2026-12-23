@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.linking;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -21,254 +21,187 @@ package com.condation.cms.modules.autolinks.linking;
  * <http://www.gnu.org/licenses/gpl-3.0.html>.
  * #L%
  */
-import com.condation.cms.api.Constants;
-import com.condation.cms.api.cache.ICache;
-import com.condation.cms.api.db.ContentNode;
-import com.condation.cms.api.db.DB;
-import com.condation.cms.api.feature.features.CurrentNodeFeature;
-import com.condation.cms.api.feature.features.DBFeature;
-import com.condation.cms.api.module.SiteModuleContext;
-import com.condation.cms.api.module.SiteRequestContext;
-import com.condation.cms.api.utils.HTTPUtil;
-import com.condation.cms.api.utils.PathUtil;
-import java.nio.file.Path;
+
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Pattern;
+import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.TreeMap;
+import lombok.extern.slf4j.Slf4j;
 
-/**
- *
- * @author t.marx
- */
-public class KeywordManager {
+/** Immutable keyword index. Each document uses one generation throughout. */
+@Slf4j
+public final class KeywordManager {
+	// Declaration order breaks priority ties.
+	enum Source { YAML, ARTICLE, TAXONOMY, VALUE }
 
-	private final ConcurrentMap<String, KeywordMapping> keywordMappings;
-	private final List<KeywordPattern> compiledPatterns;
-	private final ICache<String, String> replacementCache;
+	private static final Comparator<KeywordMapping> ORDER = Comparator
+			.comparingInt(KeywordMapping::priority).reversed()
+			.thenComparing(KeywordMapping::source)
+			.thenComparing(KeywordMapping::url);
 
-	private final ConcurrentMap<String, KeywordMapping> update_keywordMappings;
-	private final List<KeywordPattern> update_compiledPatterns;
-	
-	private final SiteModuleContext moduleContext;
-	
+	private final Map<String, List<KeywordMapping>> conflicts;
 	private final ProcessingConfig config;
+	private final Map<String, KeywordMapping> mappings;
+	private static final Pattern WORD_BOUNDARY = Pattern.compile("\\b", Pattern.UNICODE_CHARACTER_CLASS);
+	private final Prefix root = new Prefix();
 
-	public KeywordManager(ProcessingConfig config, ICache<String, String> cache, SiteModuleContext moduleContext) {
-		this.keywordMappings = new ConcurrentHashMap<>();
-		this.compiledPatterns = new CopyOnWriteArrayList<>();
-		this.update_keywordMappings = new ConcurrentHashMap<>();
-		this.update_compiledPatterns = new CopyOnWriteArrayList<>();
+	// Constructed before publication. No mutable nodes escape this index.
+	private static final class Prefix {
+		final Map<Integer, Prefix> children = new HashMap<>();
+		KeywordMapping target;
+	}
+
+	private KeywordManager(ProcessingConfig config, Map<String, KeywordMapping> mappings,
+			Map<String, List<KeywordMapping>> conflicts) {
+		this.conflicts = Map.copyOf(conflicts);
 		this.config = config;
-		this.replacementCache = cache;
-		this.moduleContext = moduleContext;
-	}
-
-	public void prepareUpdate () {
-		this.update_compiledPatterns.clear();
-		this.update_keywordMappings.clear();
-	}
-	
-	public void finishUpdate () {
-		keywordMappings.clear();
-		compiledPatterns.clear();
-		replacementCache.invalidate();
-		
-		keywordMappings.putAll(update_keywordMappings);
-		compiledPatterns.addAll(update_compiledPatterns);
-	}
-	
-	public void addKeywords(String url, String... keywords) {
-		addKeywords(url, new HashMap<>(), keywords);
-	}
-
-	public void addKeywords(String url, Map<String, String> attributes, String... keywords) {
-		KeywordMapping mapping = new KeywordMapping(url, attributes);
-
-		for (String keyword : keywords) {
-			if (keyword != null && keyword.length() >= 2) {
-				// Store keyword in original case
-				String keywordKey = config.isCaseSensitive() ? keyword : keyword.toLowerCase();
-				update_keywordMappings.put(keywordKey, mapping);
+		this.mappings = Map.copyOf(mappings);
+		this.mappings.forEach((keyword, mapping) -> {
+			var prefix = root;
+			for (int pos = 0; pos < keyword.length();) {
+				int cp = keyword.codePointAt(pos);
+				prefix = prefix.children.computeIfAbsent(cp, ignored -> new Prefix());
+				pos += Character.charCount(cp);
 			}
-		}
-		updateCompiledPatterns();
-	}
-
-	private void updateCompiledPatterns() {
-		update_compiledPatterns.clear();
-
-		// Group keywords by length for optimal matching
-		Map<Integer, List<String>> keywordsByLength = update_keywordMappings.keySet().stream()
-				.collect(Collectors.groupingBy(String::length));
-
-		// Compile patterns for each length group
-		keywordsByLength.entrySet().stream()
-				.sorted((e1, e2) -> Integer.compare(e2.getKey(), e1.getKey()))
-				.forEach(entry -> {
-					String patternStr = entry.getValue().stream()
-							.map(Pattern::quote)
-							.collect(Collectors.joining("|"));
-
-					// Add word boundaries if wholeWordsOnly is true
-					int flags = config.isCaseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
-					Pattern pattern = Pattern.compile(
-							config.isWholeWordsOnly()
-							? "\\b(" + patternStr + ")\\b"
-							: "(" + patternStr + ")",
-							flags
-					);
-
-					update_compiledPatterns.add(new KeywordPattern(pattern, entry.getKey()));
-				});
-	}
-
-	public String replaceKeywords(String text, SiteRequestContext requestContext) {
-		// Check cache first
-		String cacheKey = Integer.toHexString((text + config.hashCode()).hashCode());
-		String cachedResult = replacementCache.get(cacheKey);
-		if (cachedResult != null) {
-			return cachedResult;
-		}
-
-		final DB db = moduleContext.get(DBFeature.class).db();
-
-		ContentNode currentNode = requestContext.get(CurrentNodeFeature.class).node();
-		final Path contentBase = db.getFileSystem().resolve(Constants.Folders.CONTENT);
-		var nodePath = contentBase.resolve(currentNode.uri());
-		String currentNodeUrl = PathUtil.toURL(nodePath, contentBase);
-		
-		var kwFrequency = requestContext.get(KeywordFrequenceFeature.class);
-		var linkFrequency = requestContext.get(LinkFrequenceFeature.class);
-		
-		// Find all matches first and store them
-		List<Match> matches = new ArrayList<>();
-		for (KeywordPattern pattern : compiledPatterns) {
-			pattern.getPattern().matcher(text)
-					.results()
-					.forEach(matchResult -> {
-						String matchedText = matchResult.group(1);
-						String lookupKey = config.isCaseSensitive() ? matchedText : matchedText.toLowerCase();
-						KeywordMapping mapping = keywordMappings.get(lookupKey);
-						
-						if (mapping != null && !mapping.getUrl().equals(currentNodeUrl)) {
-							
-							if (linkFrequency.get(mapping.getUrl()) == config.getLinkFrequency()) {
-								return;
-							} else if (linkFrequency.total()>= config.getTotalLinkCount()) {
-								return;
-							}
-							
-							linkFrequency.increment(mapping.getUrl());
-							
-							matches.add(new Match(
-									matchResult.start(),
-									matchResult.end(),
-									matchedText, // Use original matched text to preserve case
-									mapping
-							));
-						}
-					});
-		}
-
-
-		// Sort matches by start position (descending), and by keyword length (descending) for overlaps
-		matches.sort((m1, m2) -> {
-			int positionComparison = Integer.compare(m2.start, m1.start);
-			if (positionComparison == 0) {
-				return Integer.compare(m2.keyword.length(), m1.keyword.length());
-			}
-			return positionComparison;
+			prefix.target = mapping;
 		});
-	
-		// Remove overlapping matches
-		List<Match> filteredMatches = new ArrayList<>();
-		int lastEnd = Integer.MAX_VALUE;
-		for (Match match : matches) {
-			if (match.end <= lastEnd) {
-				filteredMatches.add(match);
-				lastEnd = match.start; // Update the last end position
+	}
+
+	private static int fold(int cp) {
+		return Character.toLowerCase(Character.toUpperCase(cp));
+	}
+
+	private static String key(ProcessingConfig config, String keyword) {
+		if (config.caseSensitive()) {
+			return keyword;
+		}
+		var result = new StringBuilder(keyword.length());
+		keyword.codePoints().forEach(cp -> result.appendCodePoint(fold(cp)));
+		return result.toString();
+	}
+
+	ProcessingConfig config() {
+		return config;
+	}
+
+	boolean isEmpty() {
+		return mappings.isEmpty();
+	}
+
+	Map<String, List<String>> conflicts() {
+		return conflicts.entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
+				entry -> entry.getValue().stream().map(KeywordMapping::url).distinct().toList()));
+	}
+
+	record Match(int start, int end, KeywordMapping mapping) {}
+
+	Collection<Match> matches(String text, String currentUrl) {
+		var boundaries = new BitSet();
+		if (config.wholeWordsOnly()) {
+			var matcher = WORD_BOUNDARY.matcher(text);
+			while (matcher.find()) {
+				boundaries.set(matcher.start());
 			}
 		}
-	
-		// Replace keywords in the text using placeholders
-		StringBuilder result = new StringBuilder(text);
-		Map<String, String> placeholderToReplacement = new HashMap<>();
-		for (Match match : filteredMatches) {
-			String placeholder = "##PLACEHOLDER_" + match.start + "_" + match.end + "##";
-			placeholderToReplacement.put(placeholder, buildLink(match.keyword, match.mapping, requestContext));
-			result.replace(match.start, match.end, placeholder);
-		}
-	
-		// Replace placeholders with final values
-		String finalResult = result.toString();
-		for (Map.Entry<String, String> entry : placeholderToReplacement.entrySet()) {
-			finalResult = finalResult.replace(entry.getKey(), entry.getValue());
-		}
-	
-		// Cache the result
-		replacementCache.put(cacheKey, finalResult);
-		return finalResult;
 
+		var candidates = new ArrayList<Match>();
+		for (int start = 0; start < text.length(); start += Character.charCount(text.codePointAt(start))) {
+			if (config.wholeWordsOnly() && !boundaries.get(start)) {
+				continue;
+			}
+			var prefix = root;
+			for (int end = start; end < text.length() && !prefix.children.isEmpty();) {
+				int cp = text.codePointAt(end);
+				prefix = prefix.children.get(config.caseSensitive() ? cp : fold(cp));
+				if (prefix == null) {
+					break;
+				}
+				end += Character.charCount(cp);
+				if (prefix.target != null && (!config.wholeWordsOnly() || boundaries.get(end))
+						&& !KeywordMapping.destination(prefix.target.url()).equals(currentUrl)) {
+					candidates.add(new Match(start, end, prefix.target));
+				}
+			}
+		}
+
+		// Stable sorting gives the earlier occurrence precedence for equal lengths.
+		candidates.sort(Comparator.comparingInt((Match m) -> m.end() - m.start()).reversed());
+		var selected = new TreeMap<Integer, Match>();
+		for (var match : candidates) {
+			var previous = selected.lowerEntry(match.end());
+			if (previous == null || previous.getValue().end() <= match.start()) {
+				selected.put(match.start(), match);
+			}
+		}
+		return selected.values();
 	}
 
-	private String buildLink(String matchedText, KeywordMapping mapping, SiteRequestContext requestContext) {
-		String cacheKey = matchedText + mapping.hashCode();
+	public static final class Builder {
+		private final ProcessingConfig config;
+		private final Map<String, KeywordMapping> mappings = new HashMap<>();
+		private final Map<String, Set<KeywordMapping>> duplicates = new HashMap<>();
 
-		if (replacementCache.contains(cacheKey)) {
-			return replacementCache.get(cacheKey);
+		public Builder(ProcessingConfig config) {
+			this.config = config;
 		}
 
-		StringBuilder link = new StringBuilder(matchedText.length() * 2)
-				.append("<a href=\"")
-				.append(HTTPUtil.modifyUrl(mapping.getUrl(), requestContext))
-				.append("\"");
-
-		mapping.getAttributes().forEach((key, value)
-				-> link.append(" ").append(key).append("=\"").append(value).append("\""));
-
-		String theLink = link.append(">")
-				.append(matchedText) // Use original matched text to preserve case
-				.append("</a>")
-				.toString();
-
-		replacementCache.put(cacheKey, theLink);
-
-		return theLink;
-	}
-
-	private static class Match {
-
-		final int start;
-		final int end;
-		final String keyword;
-		final KeywordMapping mapping;
-
-		Match(int start, int end, String keyword, KeywordMapping mapping) {
-			this.start = start;
-			this.end = end;
-			this.keyword = keyword;
-			this.mapping = mapping;
-		}
-	}
-
-	private static class KeywordPattern {
-
-		private final Pattern pattern;
-		private final int length;
-
-		public KeywordPattern(Pattern pattern, int length) {
-			this.pattern = pattern;
-			this.length = length;
+		public void add(String url, Map<String, String> attributes, List<String> keywords) {
+			add(url, attributes, keywords, Source.YAML, 100);
 		}
 
-		public Pattern getPattern() {
-			return pattern;
+		void add(String url, Map<String, String> attributes, List<String> keywords, Source source, int priority) {
+			var mapping = new KeywordMapping(url, attributes, source, priority);
+			for (String keyword : keywords) {
+				if (keyword != null && keyword.length() >= 2 && !keyword.isBlank()) {
+					String normalized = key(config, keyword);
+					var old = mappings.putIfAbsent(normalized, mapping);
+					if (old == null) {
+						continue;
+					}
+					if (!old.url().equals(url)) {
+						var candidates = duplicates.computeIfAbsent(normalized, ignored -> new HashSet<>());
+						candidates.add(old);
+						candidates.add(mapping);
+					}
+					if (ORDER.compare(mapping, old) < 0) {
+						mappings.put(normalized, mapping);
+					}
+				}
+			}
+		}
+
+		public KeywordManager build() {
+			return build(null);
+		}
+
+		KeywordManager build(KeywordManager previous) {
+			var conflicts = new TreeMap<String, List<KeywordMapping>>();
+			duplicates.forEach((keyword, candidates) -> {
+				candidates.add(mappings.get(keyword));
+				conflicts.put(keyword, candidates.stream().sorted(ORDER).toList());
+			});
+			if (previous != null && previous.config.equals(config) && previous.mappings.equals(mappings)
+					&& previous.conflicts.equals(conflicts)) {
+				return previous;
+			}
+			var result = new KeywordManager(config, mappings, conflicts);
+			conflicts.forEach((keyword, candidates) -> {
+				if (previous == null || !candidates.equals(previous.conflicts.get(keyword))) {
+					var targets = candidates.stream()
+							.map(m -> m.url() + " (" + m.source() + ", " + m.priority() + ")")
+							.collect(Collectors.joining(", "));
+					log.warn("Duplicate autolink '{}': {} -> {}", keyword, targets, mappings.get(keyword).url());
+				}
+			});
+			return result;
 		}
 	}
 }

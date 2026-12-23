@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.linking;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -22,140 +22,33 @@ package com.condation.cms.modules.autolinks.linking;
  * #L%
  */
 
-import java.util.Arrays;
-import java.util.Collection;
-import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
-import lombok.Getter;
-import lombok.Setter;
+import java.util.stream.Collectors;
+import lombok.Builder;
+import org.jsoup.select.Selector;
 
-public class ProcessingConfig {
-    private final Set<String> excludedTags;
-    private boolean caseSensitive;
-    private boolean wholeWordsOnly;
-	private int linkFrequency = 2;
-	private int totalLinkCount = 10;
-	private boolean useTaxonomies;
-	@Getter
-	@Setter
-	private boolean useTaxonomyValues;
+@Builder(toBuilder = true, builderMethodName = "")
+public record ProcessingConfig(boolean caseSensitive, boolean wholeWordsOnly,
+		int linkFrequency, int totalLinkCount, boolean useTaxonomies,
+		boolean useTaxonomyValues, Set<String> excludedTags, List<String> excludeSelectors,
+		boolean countExistingLinks) {
 
-    private ProcessingConfig(Builder builder) {
-        this.excludedTags = new HashSet<>(builder.excludedTags);
-        this.caseSensitive = builder.caseSensitive;
-        this.wholeWordsOnly = builder.wholeWordsOnly;
-		this.linkFrequency = builder.linkFrequency;
-		this.totalLinkCount = builder.totalLinkCount;
-		this.useTaxonomies = builder.useTaxonomies;
-		this.useTaxonomyValues = builder.useTaxonomyValues;
-    }
+	public static final ProcessingConfig DEFAULT = new ProcessingConfig(false, true, 2, 10,
+			true, false, Set.of("a", "script", "style", "code", "pre"), List.of(), false);
 
-	public void setCaseSensitive(boolean caseSensitive) {
-		this.caseSensitive = caseSensitive;
+	public ProcessingConfig {
+		if (linkFrequency < 0 || totalLinkCount < 0) {
+			throw new IllegalArgumentException("Link limits must be non-negative");
+		}
+		excludeSelectors = List.copyOf(excludeSelectors);
+		excludeSelectors.forEach(Selector::evaluatorOf);
+		excludedTags = excludedTags.stream().map(tag -> tag.toLowerCase(Locale.ROOT))
+				.collect(Collectors.toUnmodifiableSet());
 	}
 
-	public void setWholeWordsOnly(boolean wholeWordsOnly) {
-		this.wholeWordsOnly = wholeWordsOnly;
+	public boolean isExcludedTag(String tag) {
+		return "a".equals(tag) || excludedTags.contains(tag);
 	}
-
-	public void setExcludeTags (Collection<String> tags) {
-		excludedTags.clear();
-		excludedTags.addAll(tags);
-	}
-	
-	public void setUseTaxonomies (boolean useTaxonomies) {
-		this.useTaxonomies = useTaxonomies;
-	}
-	
-    public boolean isUseTaxonomies() {
-        return useTaxonomies;
-    }
-	
-	
-	
-    public boolean isExcludedTag(String tag) {
-        return excludedTags.contains(tag.toLowerCase());
-    }
-
-    public boolean isCaseSensitive() {
-        return caseSensitive;
-    }
-
-    public boolean isWholeWordsOnly() {
-        return wholeWordsOnly;
-    }
-
-	public int getLinkFrequency() {
-		return linkFrequency;
-	}
-
-	public void setLinkFrequency(int linkFrequency) {
-		this.linkFrequency = linkFrequency;
-	}
-
-	public int getTotalLinkCount() {
-		return totalLinkCount;
-	}
-
-	public void setTotalLinkCount(int totalLinkCount) {
-		this.totalLinkCount = totalLinkCount;
-	}
-	
-	
-
-    public static class Builder {
-        private Set<String> excludedTags;
-        private boolean caseSensitive;
-        private boolean wholeWordsOnly;
-		private int linkFrequency = 2;
-		private int totalLinkCount = 10;
-		private boolean useTaxonomies;
-		private boolean useTaxonomyValues;
-
-        public Builder() {
-            this.excludedTags = new HashSet<>(Arrays.asList("a", "script", "style", "code", "pre"));
-            this.caseSensitive = false;
-            this.wholeWordsOnly = true;
-			this.useTaxonomies = true;
-			this.useTaxonomyValues = false;
-        }
-
-		public Builder setLinkFrequency(int lingFreq) {
-            this.linkFrequency = lingFreq;
-            return this;
-        }
-		
-		public Builder setTotalLinkCount(int lingTotal) {
-            this.totalLinkCount = lingTotal;
-            return this;
-        }
-		
-        public Builder setExcludedTags(Set<String> excludedTags) {
-            this.excludedTags = excludedTags;
-            return this;
-        }
-
-        public Builder setCaseSensitive(boolean caseSensitive) {
-            this.caseSensitive = caseSensitive;
-            return this;
-        }
-        public Builder setUseTaxonomies(boolean useTaxonomies) {
-            this.useTaxonomies = useTaxonomies;
-            return this;
-        }
-		public Builder setUseTaxonomyValues(boolean useTaxonomyValues) {
-            this.useTaxonomyValues = useTaxonomyValues;
-            return this;
-        }
-		
-
-        public Builder setWholeWordsOnly(boolean wholeWordsOnly) {
-            this.wholeWordsOnly = wholeWordsOnly;
-            return this;
-        }
-
-        public ProcessingConfig build() {
-            return new ProcessingConfig(this);
-        }
-    }
 }

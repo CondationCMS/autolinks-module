@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.linking;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -22,27 +22,22 @@ package com.condation.cms.modules.autolinks.linking;
  * #L%
  */
 
-import java.util.HashMap;
+import com.condation.cms.api.utils.PathUtil;
 import java.util.Map;
+import java.util.Objects;
 
-/**
- *
- * @author t.marx
- */
-class KeywordMapping {
-    private final String url;
-    private final Map<String, String> attributes;
+record KeywordMapping(String url, Map<String, String> attributes, KeywordManager.Source source, int priority) {
+	static String destination(String href) {
+		int fragment = href.indexOf('#');
+		String path = fragment < 0 ? href : href.substring(0, fragment);
+		return path.startsWith("/") && !path.startsWith("//") ? PathUtil.normalizeURL(path) : path;
+	}
 
-    public KeywordMapping(String url, Map<String, String> attributes) {
-        this.url = url;
-        this.attributes = new HashMap<>(attributes);
-    }
-
-    public String getUrl() {
-        return url;
-    }
-
-    public Map<String, String> getAttributes() {
-        return attributes;
-    }
+	KeywordMapping {
+		Objects.requireNonNull(url, "Missing autolink URL");
+		if (url.isBlank()) {
+			throw new IllegalArgumentException("Empty autolink URL");
+		}
+		attributes = Map.copyOf(attributes);
+	}
 }

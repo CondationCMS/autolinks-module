@@ -4,6 +4,8 @@ template: start.html
 search:
     index: false
 autolinks:
+    priority: 50
+    targetEnabled: true
     keywords: ["java", "jvm"]
 ---
 

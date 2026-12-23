@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.linking;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -22,105 +22,146 @@ package com.condation.cms.modules.autolinks.linking;
  * #L%
  */
 
-/**
- *
- * @author t.marx
- */
-import com.condation.cms.api.cache.ICache;
-import com.condation.cms.api.module.SiteModuleContext;
-import com.condation.cms.api.module.SiteRequestContext;
+import com.condation.cms.api.feature.Feature;
+import com.condation.cms.api.feature.features.CurrentNodeFeature;
+import com.condation.cms.api.request.RequestContext;
+import com.condation.cms.api.utils.HTTPUtil;
+import com.condation.cms.api.utils.PathUtil;
 import java.io.IOException;
-import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.jsoup.Jsoup;
-import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.nodes.TextNode;
 
-import java.util.*;
-import java.util.function.Consumer;
-import lombok.AccessLevel;
-import lombok.Getter;
+public class KeywordLinkProcessor implements Feature {
+	private volatile KeywordManager index;
+	private String lastYaml;
 
-public class KeywordLinkProcessor implements Consumer<KeywordConfiguration.Keyword> {
-	private final KeywordManager keywordManager;
-    private final ProcessingConfig config;
-    private static final int MINIMUM_KEYWORD_LENGTH = 2;
-	
-	@Getter
-	private KeywordConfiguration keywordConfig;
-	
-	public KeywordLinkProcessor(ProcessingConfig config, ICache<String, String> cache, SiteModuleContext context) {
-        this.keywordManager = new KeywordManager(config, cache, context);
-        this.config = config;
-    }
-
-	public static KeywordLinkProcessor build (Path configFile, ICache<String, String> cache, SiteModuleContext moduleContext) throws IOException {
-		ProcessingConfig pconfig = new ProcessingConfig.Builder().build();
-		var processor = new KeywordLinkProcessor(pconfig, cache, moduleContext);
-		KeywordConfiguration kconfig = new KeywordConfiguration(configFile, processor, pconfig);
-		
-		processor.keywordConfig = kconfig;
-		
-		return processor;
+	public KeywordLinkProcessor() {
+		this(new KeywordManager.Builder(ProcessingConfig.DEFAULT).build());
 	}
 
-	public KeywordManager getKeywordManager() {
-		return keywordManager;
+	public KeywordLinkProcessor(KeywordManager index) {
+		this.index = index;
 	}
-	
-	
-	
-	public void update () {
-		keywordManager.prepareUpdate();
-		keywordConfig.update();
-		keywordManager.finishUpdate();
+
+	/** Conflicting keywords and their candidate URLs, winning URL first. */
+	public Map<String, List<String>> conflicts() {
+		return index.conflicts();
 	}
-	
-    public String process(String htmlContent, SiteRequestContext requestContext) {
-        if (htmlContent == null || htmlContent.length() < MINIMUM_KEYWORD_LENGTH) {
-            return htmlContent;
-        }
 
-		requestContext.add(KeywordFrequenceFeature.class, new KeywordFrequenceFeature());
-		requestContext.add(LinkFrequenceFeature.class, new LinkFrequenceFeature());
-		
-        Document doc = Jsoup.parse(htmlContent);
-        processNode(doc.body(), requestContext);
-        String result = doc.body().html();
-        doc.html(""); // Clear for reuse
-        return result;
-    }
+	public void update(KeywordConfiguration configuration) throws IOException {
+		refresh(configuration, true);
+	}
 
-    private void processNode(Element element, SiteRequestContext requestContext) {
-        if (config.isExcludedTag(element.tagName())) {
-            return;
-        }
+	public synchronized boolean refresh(KeywordConfiguration configuration, boolean contentChanged) throws IOException {
+		String yaml = configuration.readYaml();
+		if (!contentChanged && yaml.equals(lastYaml)) {
+			return false;
+		}
+		var next = configuration.load(yaml, index);
+		lastYaml = yaml;
+		if (next == index) {
+			return false;
+		}
+		index = next;
+		return true;
+	}
 
-        // Process all text nodes in one pass
-        element.textNodes().forEach(textNode -> processTextNode(textNode, requestContext));
-        
-        // Process child elements
-        element.children().forEach(node -> processNode(node, requestContext));
-    }
+	public String process(String html, RequestContext request) {
+		var snapshot = index;
+		if (html == null || html.length() < 2 || snapshot.isEmpty()) {
+			return html;
+		}
+		var node = request.get(CurrentNodeFeature.class).node();
+		var document = Jsoup.parseBodyFragment(html);
+		document.outputSettings().prettyPrint(false);
+		var renderer = new Renderer(snapshot, request, PathUtil.toURL(node.uri()));
+		renderer.prepare(document.body());
+		int existing = renderer.total;
+		renderer.visit(document.body());
+		return renderer.total == existing ? html : document.body().html();
+	}
 
-    private void processTextNode(TextNode textNode, SiteRequestContext requestContext) {
-        String processed = keywordManager.replaceKeywords(textNode.text(), requestContext);
-        if (!textNode.text().equals(processed)) {
-            textNode.after(processed);
-            textNode.remove();
-        }
-    }
+	private static final class Renderer {
+		private final KeywordManager index;
+		private final RequestContext request;
+		private final String currentUrl;
+		private final Map<String, Integer> counts = new HashMap<>();
+		private final Set<Element> excluded = new HashSet<>();
+		private int total;
 
-    public void addKeywords(String url, String... keywords) {
-        keywordManager.addKeywords(url, keywords);
-    }
+		Renderer(KeywordManager index, RequestContext request, String currentUrl) {
+			this.index = index;
+			this.request = request;
+			this.currentUrl = currentUrl;
+		}
 
-    public void addKeywords(String url, Map<String, String> attributes, String... keywords) {
-        keywordManager.addKeywords(url, attributes, keywords);
-    }
+		void prepare(Element body) {
+			for (String selector : index.config().excludeSelectors()) {
+				excluded.addAll(body.select(selector));
+			}
+			if (index.config().countExistingLinks()) {
+				for (var anchor : body.select("a[href]")) {
+					String href = anchor.attr("href").trim();
+					if (!href.isEmpty() && !href.startsWith("#")) {
+						counts.merge(KeywordMapping.destination(href), 1, Integer::sum);
+						total++;
+					}
+				}
+			}
+		}
 
-	@Override
-	public void accept(KeywordConfiguration.Keyword keyword) {
-		addKeywords(keyword.url(), keyword.keywordArray());
+		void visit(Element element) {
+			if (excluded.contains(element) || index.config().isExcludedTag(element.normalName())
+					|| element.hasAttr("data-no-autolinks")) {
+				return;
+			}
+			for (var child : List.copyOf(element.childNodes())) {
+				if (total >= index.config().totalLinkCount()) {
+					break;
+				}
+				if (child instanceof TextNode text) {
+					link(text);
+				} else if (child instanceof Element nested) {
+					visit(nested);
+				}
+			}
+		}
+
+		private void link(TextNode node) {
+			String text = node.getWholeText();
+			int offset = 0;
+			for (var match : index.matches(text, currentUrl)) {
+				if (total >= index.config().totalLinkCount()) {
+					break;
+				}
+				var mapping = match.mapping();
+				var href = HTTPUtil.modifyUrl(mapping.url(), request);
+				var url = KeywordMapping.destination(href);
+				if (counts.getOrDefault(url, 0) >= index.config().linkFrequency()) {
+					continue;
+				}
+				if (offset < match.start()) {
+					node.before(new TextNode(text.substring(offset, match.start())));
+				}
+				var anchor = new Element("a").attr("href", href);
+				mapping.attributes().forEach(anchor::attr);
+				anchor.text(text.substring(match.start(), match.end()));
+				node.before(anchor);
+				offset = match.end();
+				counts.merge(url, 1, Integer::sum);
+				total++;
+			}
+			if (offset == text.length() && offset > 0) {
+				node.remove();
+			} else if (offset > 0) {
+				node.text(text.substring(offset));
+			}
+		}
 	}
 }

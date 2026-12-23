@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.linking;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -21,158 +21,76 @@ package com.condation.cms.modules.autolinks.linking;
  * <http://www.gnu.org/licenses/gpl-3.0.html>.
  * #L%
  */
-import com.condation.cms.api.Constants;
-import com.condation.cms.api.db.ContentNode;
+
 import com.condation.cms.api.db.DB;
+import com.condation.cms.api.repository.ContentRepository;
 import com.condation.cms.api.utils.MapUtil;
 import com.condation.cms.api.utils.PathUtil;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
-import java.util.Collection;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import org.yaml.snakeyaml.Yaml;
 
-/**
- *
- * @author t.marx
- */
-public class KeywordConfiguration {
+public record KeywordConfiguration(Path configFile, ContentRepository repository, DB db) {
 
-	public final Path configFile;
-	private FileTime lastModifiedTime;
-	private final Consumer<Keyword> updateConsumer;
-	private final ProcessingConfig config;
-
-	private DB db;
-
-	public KeywordConfiguration(Path configFile, Consumer<Keyword> updateConsumer, ProcessingConfig config) throws IOException {
-		this.configFile = configFile;
-		this.updateConsumer = updateConsumer;
-		this.config = config;
+	KeywordManager load() throws IOException {
+		return load(readYaml(), null);
 	}
 
-	public void setDB(DB db) {
-		this.db = db;
+	String readYaml() throws IOException {
+		return Files.notExists(configFile) ? "" : Files.readString(configFile);
 	}
 
-	public boolean isUpdateNecassary() {
-		try {
-			return isModified();
-		} catch (IOException ex) {
-			return false;
+	@SuppressWarnings("unchecked")
+	KeywordManager load(String source, KeywordManager previous) {
+		Map<String, Object> yaml = new Yaml().load(source);
+		if (yaml == null) {
+			yaml = Map.of();
 		}
-	}
+		var defaults = ProcessingConfig.DEFAULT;
+		var tags = new HashSet<String>(yaml.containsKey("excludeTags")
+				? (List<String>) yaml.get("excludeTags") : defaults.excludedTags());
+		tags.addAll((List<String>) yaml.getOrDefault("additionalExcludeTags", List.of()));
+		var config = new ProcessingConfig(
+				(boolean) yaml.getOrDefault("caseSensitive", defaults.caseSensitive()),
+				(boolean) yaml.getOrDefault("wholeWordsOnly", defaults.wholeWordsOnly()),
+				(int) yaml.getOrDefault("linkFrequency", defaults.linkFrequency()),
+				(int) yaml.getOrDefault("totalLinkCount", defaults.totalLinkCount()),
+				(boolean) yaml.getOrDefault("useTaxonomies", defaults.useTaxonomies()),
+				(boolean) yaml.getOrDefault("useTaxonomyValues", defaults.useTaxonomyValues()),
+				tags, (List<String>) yaml.getOrDefault("excludeSelectors", List.of()),
+				(boolean) yaml.getOrDefault("countExistingLinks", defaults.countExistingLinks()));
 
-	private boolean isModified() throws IOException {
-		if (Files.exists(configFile) && lastModifiedTime == null) {
-			return true;
-		} else if (!Files.exists(configFile)) {
-			return false;
-		} else if (Files.exists(configFile)
-				&& Files.getLastModifiedTime(configFile).compareTo(lastModifiedTime) > 0) {
-			return true;
-		}
-
-		return false;
-	}
-
-	private void updateLastModifiedTime() throws IOException {
-		if (Files.exists(configFile)) {
-			this.lastModifiedTime = Files.getLastModifiedTime(configFile);
-		}
-	}
-
-	public void update() {
-
-		loadFromDB();
-
-		loadFromTaxonomies();
-
-		if (!Files.exists(configFile)) {
-			return;
-		}
-
-		try (FileInputStream fis = new FileInputStream(this.configFile.toFile())) {
-			Yaml yaml = new Yaml();
-			Map<String, Object> yamlData = yaml.load(fis);
-
-			config.setCaseSensitive((boolean) yamlData.getOrDefault("caseSensitive", true));
-			config.setWholeWordsOnly((boolean) yamlData.getOrDefault("wholeWordsOnly", true));
-			config.setUseTaxonomies((boolean) yamlData.getOrDefault("useTaxonomies", true));
-			config.setUseTaxonomyValues((boolean) yamlData.getOrDefault("useTaxonomyValues", true));
-
-			config.setLinkFrequency((int) yamlData.getOrDefault("linkFrequency", 2));
-			config.setTotalLinkCount((int) yamlData.getOrDefault("totalLinkCount", 10));
-
-			config.setExcludeTags((Collection<String>) yamlData.getOrDefault("excludeTags", Collections.emptyList()));
-
-			List<Map<String, Object>> replacements = (List<Map<String, Object>>) yamlData.getOrDefault("replacements", Collections.emptyList());
-
-			if (replacements != null) {
-				replacements.stream()
-						.map(map -> new Keyword((String) map.get("link"), (List<String>) map.get("keywords")))
-						.forEach(updateConsumer);
+		var index = new KeywordManager.Builder(config);
+		for (var node : repository.query().whereExists("autolinks.keywords").get()) {
+			if (!node.getMetaValue("autolinks.targetEnabled", true)) {
+				continue;
 			}
-
-			updateLastModifiedTime();
-
-		} catch (IOException e) {
-			throw new RuntimeException("Failed to load configuration from " + configFile.toString(), e);
+			var keywords = (List<String>) MapUtil.getValue(node.data(), "autolinks.keywords");
+			index.add(PathUtil.toURL(node.uri()), Map.of(), keywords, KeywordManager.Source.ARTICLE,
+					node.getMetaValue("autolinks.priority", 50));
 		}
-	}
-
-	private void loadFromTaxonomies() {
-		if (db == null) {
-			return;
-		}
-
-		if (config.isUseTaxonomies()) {
-			db.getTaxonomies().all().forEach(taxo -> {
-				String url = "/%s".formatted(taxo.slug);
-				updateConsumer.accept(new Keyword(url, List.of(taxo.title)));
+		if (config.useTaxonomies() || config.useTaxonomyValues()) {
+			db.getTaxonomies().all().forEach(taxonomy -> {
+				String base = "/" + taxonomy.slug;
+				if (config.useTaxonomies()) {
+					index.add(base, Map.of(), List.of(taxonomy.title), KeywordManager.Source.TAXONOMY, 20);
+				}
+				if (config.useTaxonomyValues()) {
+					taxonomy.getValues().values().forEach(value ->
+							index.add(base + "/" + value.id, Map.of(), List.of(value.title),
+									KeywordManager.Source.VALUE, 10));
+				}
 			});
 		}
-
-		if (config.isUseTaxonomyValues()) {
-			db.getTaxonomies().all().forEach(taxo -> {
-				taxo.getValues().values().forEach(value -> {
-					String url = "/%s/%s".formatted(taxo.slug, value.id);
-					updateConsumer.accept(new Keyword(url, List.of(value.title)));
-				});
-			});
+		var replacements = (List<Map<String, Object>>) yaml.getOrDefault("replacements", List.of());
+		for (var replacement : replacements) {
+			index.add((String) replacement.get("link"), Map.of(), (List<String>) replacement.get("keywords"),
+					KeywordManager.Source.YAML, (int) replacement.getOrDefault("priority", 100));
 		}
+		return index.build(previous);
 	}
-
-	private void loadFromDB() {
-		if (db == null) {
-			return;
-		}
-		var query = db.getContent().query((ContentNode t, Integer u) -> t);
-
-		var nodes = query.whereExists("autolinks.keywords").get();
-
-		nodes.forEach(node -> {
-			final Path contentBase = db.getFileSystem().resolve(Constants.Folders.CONTENT);
-			var nodePath = contentBase.resolve(node.uri());
-
-			String url = PathUtil.toURL(nodePath, contentBase);
-			List<String> keywords = (List<String>) MapUtil.getValue(node.data(), "autolinks.keywords");
-
-			updateConsumer.accept(new Keyword(url, keywords));
-		});
-	}
-
-	public static record Keyword(String url, List<String> keywords) {
-
-		public String[] keywordArray() {
-			return keywords.toArray(String[]::new);
-		}
-	}
-
 }

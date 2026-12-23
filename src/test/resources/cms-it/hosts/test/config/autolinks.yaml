@@ -1,0 +1,7 @@
+linkFrequency: 1
+countExistingLinks: true
+additionalExcludeTags: [h1]
+excludeSelectors: [".promo"]
+replacements:
+  - link: /manual
+    keywords: [Handbuch, Äpfel]

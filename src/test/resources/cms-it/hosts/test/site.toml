@@ -1,0 +1,8 @@
+id = "autolinks-test"
+hostname = ["127.0.0.1", "localhost"]
+baseurl = "BASE_URL"
+locale = "de_DE"
+theme = "test"
+
+[modules]
+active = ["autolinks-module"]

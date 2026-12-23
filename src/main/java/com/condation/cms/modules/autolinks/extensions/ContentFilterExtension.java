@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.extensions;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -22,40 +22,30 @@ package com.condation.cms.modules.autolinks.extensions;
  * #L%
  */
 
+import com.condation.cms.api.annotations.Filter;
 import com.condation.cms.api.extensions.HookSystemRegisterExtensionPoint;
 import com.condation.cms.api.feature.features.CurrentNodeFeature;
-import com.condation.cms.api.hooks.FilterContext;
-import com.condation.cms.api.hooks.HookSystem;
-import com.condation.cms.api.hooks.Hooks;
+import com.condation.cms.api.request.RequestContextScope;
+import com.condation.cms.modules.autolinks.linking.KeywordLinkProcessor;
 import com.condation.modules.api.annotation.Extension;
 
-/**
- *
- * @author t.marx
- */
 @Extension(HookSystemRegisterExtensionPoint.class)
 public class ContentFilterExtension extends HookSystemRegisterExtensionPoint {
 
-	@Override
-	public void register(HookSystem hookSystem) {
-
-		hookSystem.registerFilter(
-				Hooks.CONTENT_FILTER.hook(),
-				this::filterContent,
-				1000
-		);
-
-	}
-
-	private String filterContent (FilterContext<String> context) {
-		if (!getRequestContext().has(CurrentNodeFeature.class)) {
-			return context.value();
+	@Filter(value = "system/content/filter", priority = 1000)
+	public String filterContent(String content) {
+		if (!RequestContextScope.REQUEST_CONTEXT.isBound()) {
+			return content;
 		}
-		var currentNode = getRequestContext().get(CurrentNodeFeature.class).node();
-		if (currentNode.getMetaValue("autolinks.disabled", false)) {
-			return context.value();
+		var request = getRequestContext();
+		if (request == null || !request.has(CurrentNodeFeature.class)) {
+			return content;
 		}
-		return LifeCycleExtension.PROCESSOR.process(context.value(), getRequestContext());
+		var node = request.get(CurrentNodeFeature.class).node();
+		if (Boolean.TRUE.equals(node.getMetaValue("autolinks.disabled", false))) {
+			return content;
+		}
+		var processor = getContext().get(KeywordLinkProcessor.class);
+		return processor == null ? content : processor.process(content, request);
 	}
-	
 }

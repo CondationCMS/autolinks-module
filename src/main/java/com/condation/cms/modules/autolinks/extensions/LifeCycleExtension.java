@@ -2,7 +2,7 @@ package com.condation.cms.modules.autolinks.extensions;
 
 /*-
  * #%L
- * seo-module
+ * autolinks-module
  * %%
  * Copyright (C) 2024 - 2025 CondationCMS
  * %%
@@ -21,58 +21,73 @@ package com.condation.cms.modules.autolinks.extensions;
  * <http://www.gnu.org/licenses/gpl-3.0.html>.
  * #L%
  */
-import com.condation.cms.api.cache.CacheManager;
-import com.condation.cms.api.cache.ICache;
-import com.condation.cms.api.db.DB;
-import com.condation.cms.api.feature.features.CacheManagerFeature;
+
+import com.condation.cms.api.eventbus.events.ContentChangedEvent;
+import com.condation.cms.api.eventbus.events.InvalidateContentCacheEvent;
+import com.condation.cms.api.eventbus.events.lifecycle.HostReadyEvent;
+import com.condation.cms.api.eventbus.events.ReIndexContentMetaDataEvent;
+import com.condation.cms.api.eventbus.events.ReloadTaxonomyConfig;
 import com.condation.cms.api.feature.features.CronJobSchedulerFeature;
 import com.condation.cms.api.feature.features.DBFeature;
+import com.condation.cms.api.feature.features.EventBusFeature;
+import com.condation.cms.api.feature.features.RepositoryFeature;
 import com.condation.cms.api.module.SiteModuleContext;
-import com.condation.cms.api.module.SiteRequestContext;
-import com.condation.cms.api.scheduler.CronJobContext;
+import com.condation.cms.modules.autolinks.linking.KeywordConfiguration;
 import com.condation.cms.modules.autolinks.linking.KeywordLinkProcessor;
-import com.condation.modules.api.ModuleLifeCycleExtension;
 import com.condation.modules.api.annotation.Extension;
-import java.io.IOException;
-import java.nio.file.Path;
-import java.time.Duration;
+import com.condation.modules.api.ModuleLifeCycleExtension;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 
-/**
- *
- * @author t.marx
- */
 @Slf4j
 @Extension(ModuleLifeCycleExtension.class)
-public class LifeCycleExtension extends ModuleLifeCycleExtension<SiteModuleContext, SiteRequestContext> {
-
-	public static KeywordLinkProcessor PROCESSOR;
+public class LifeCycleExtension extends ModuleLifeCycleExtension<SiteModuleContext> {
+	private final AtomicBoolean dirty = new AtomicBoolean(true);
+	private int ticks;
+	private static final String JOB = "autolinks-module.refresh";
 
 	@Override
 	public void init() {
-
+		var events = getContext().get(EventBusFeature.class).eventBus();
+		// EventBus has no unregister method. Capture only the flag, not the site context.
+		var pending = dirty;
+		events.register(ContentChangedEvent.class, event -> pending.set(true));
+		events.register(ReloadTaxonomyConfig.class, event -> pending.set(true));
+		events.register(ReIndexContentMetaDataEvent.class, event -> pending.set(true));
+		events.register(HostReadyEvent.class, event -> pending.set(true));
 	}
 
 	@Override
 	public void activate() {
+		var db = getContext().get(DBFeature.class).db();
+		var config = new KeywordConfiguration(db.getFileSystem().resolve("config/autolinks.yaml"),
+				getContext().get(RepositoryFeature.class).contentRepository(), db);
+		var processor = new KeywordLinkProcessor();
+		getContext().add(KeywordLinkProcessor.class, processor);
+		dirty.set(true);
+		refresh(processor, config, true);
+		getContext().get(CronJobSchedulerFeature.class).cronJobScheduler()
+				.schedule("0/15 * * * * ? *", JOB, job -> refresh(processor, config, false));
+	}
+
+	private synchronized void refresh(KeywordLinkProcessor processor, KeywordConfiguration config, boolean initial) {
 		try {
-			final DB db = getContext().get(DBFeature.class).db();
-			Path configPath = db.getFileSystem().resolve("config/autolinks.yaml");
-
-			ICache<String, String> cache = getContext().get(CacheManagerFeature.class).cacheManager().get(
-					"autolinks.content",
-					new CacheManager.CacheConfig(100l, Duration.ofMinutes(1)));
-
-			PROCESSOR = KeywordLinkProcessor.build(configPath, cache, getContext());
-			PROCESSOR.getKeywordConfig().setDB(db);
-
-			getContext().get(CronJobSchedulerFeature.class)
-					.cronJobScheduler().schedule("0/15 * * * * ? *", "", (CronJobContext jobContext) -> {
-						PROCESSOR.update();
-					});
-		} catch (IOException ex) {
-			log.error("", ex);
+			// Batch file events and rescan every five minutes in case an event was missed.
+			boolean reload = dirty.getAndSet(false) || ++ticks >= 20;
+			if (reload) {
+				ticks = 0;
+			}
+			if (processor.refresh(config, reload) && !initial) {
+				getContext().get(EventBusFeature.class).eventBus().publish(new InvalidateContentCacheEvent());
+			}
+		} catch (Exception ex) {
+			dirty.set(true);
+			log.error("Unable to refresh autolinks, keeping the previous keyword index", ex);
 		}
 	}
 
+	@Override
+	public void deactivate() {
+		getContext().get(CronJobSchedulerFeature.class).cronJobScheduler().remove(JOB);
+	}
 }
